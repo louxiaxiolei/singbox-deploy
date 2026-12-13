@@ -30,8 +30,16 @@ ensure_python() {
 systemd_required() {
   [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null || { echo '中转与落地管理需要 systemd';return 1; }
 }
+singbox_version() (
+  ulimit -c 0
+  local out
+  command -v sing-box >/dev/null || return 1
+  out=$(timeout -k 2 15 sing-box version 2>/dev/null) || return 1
+  [[ "$out" == "sing-box version "* ]] || return 1
+  printf '%s\n' "${out%%$'\n'*}"
+)
 singbox_required() {
-  command -v sing-box >/dev/null || { echo '请先选择 1 安装至少一个节点';return 1; }
+  singbox_version >/dev/null || { echo '核心未安装或运行异常，请先选择 1 修复并安装节点';return 1; }
 }
 node_install() {
   fetch install.sh "$CACHE/install.sh" || return
@@ -64,7 +72,7 @@ landing_manage() {
 }
 status() {
   echo '=== sing-box ==='
-  if command -v sing-box >/dev/null;then sing-box version | head -1;else echo '尚未安装';fi
+  singbox_version || echo '核心未安装或运行异常，请选择 1 修复'
   echo '=== 本项目普通节点 ==='
   local f id
   for f in /etc/singbox-deploy/nodes/*.json;do
