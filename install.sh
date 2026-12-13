@@ -16,9 +16,9 @@ install_lm_launcher(){
   if [[ "$source" == /dev/fd/* || "$source" == /proc/self/fd/* ]]; then
     local tmp
     tmp=$(mktemp)
-    if command -v curl >/dev/null 2>&1 && curl -fsSL --connect-timeout 5 --max-time 30 "https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/main/install.sh" -o "$tmp"; then
+    if command -v curl >/dev/null 2>&1 && curl -fsSL --connect-timeout 5 --max-time 30 "https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/relay/install.sh" -o "$tmp"; then
       install -m 700 "$tmp" "$target"
-    elif command -v wget >/dev/null 2>&1 && wget -qO "$tmp" -T 30 "https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/main/install.sh"; then
+    elif command -v wget >/dev/null 2>&1 && wget -qO "$tmp" -T 30 "https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/relay/install.sh"; then
       install -m 700 "$tmp" "$target"
     fi
     rm -f "$tmp"
@@ -32,7 +32,7 @@ install_lm_launcher(){
   cat > /usr/local/bin/LM <<'LM_SCRIPT'
 #!/usr/bin/env bash
 set -Eeuo pipefail
-url="https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/main/install.sh"
+url="https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/relay/install.sh"
 target=/usr/local/lib/singbox-deploy/install.sh
 if [[ -s "$target" ]]; then exec bash "$target" "$@"; fi
 tmp=$(mktemp)
@@ -72,10 +72,132 @@ port_available(){
   return 0
 }
 public_ip(){ local v u; if [[ -n "${SSH_CONNECTION:-}" ]]; then v=$(awk '{print $3}' <<< "$SSH_CONNECTION"); if [[ "$v" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && ! [[ "$v" =~ ^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|169\.254\.) ]]; then echo "$v"; return; fi; fi; for u in https://api.ipify.org https://ipv4.icanhazip.com; do v=$(curl -4fsSL --connect-timeout 3 --max-time 8 "$u" 2>/dev/null || true); v=${v//$'\n'/}; if [[ "$v" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then echo "$v"; return; fi; done; return 1; }
-install_deps(){ case "$PKG" in apk) apk add --no-cache curl ca-certificates tar gzip openssl jq coreutils;; apt) export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y curl ca-certificates tar gzip openssl jq coreutils;; dnf) dnf install -y curl ca-certificates tar gzip openssl jq coreutils;; esac; }
-install_singbox(){ if command -v sing-box >/dev/null 2>&1; then return; fi; if case "$PKG" in apk) apk add --no-cache sing-box;; apt) apt-get install -y sing-box;; dnf) dnf install -y sing-box;; esac >/dev/null 2>&1; then return; fi; local tag ver dir tmp; tag=$(curl -fsSL --retry 2 https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r .tag_name); [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die '无法获取官方稳定版'; ver=${tag#v}; dir="sing-box-$ver-linux-$SARCH"; tmp=$(mktemp -d); curl -fL --retry 2 --max-time 180 "https://github.com/SagerNet/sing-box/releases/download/$tag/$dir.tar.gz" -o "$tmp/a.tar.gz" || die '下载 sing-box 失败'; tar -xzf "$tmp/a.tar.gz" -C "$tmp" "$dir/sing-box" || die '解压失败'; install -m 755 "$tmp/$dir/sing-box" /usr/local/bin/sing-box; rm -rf "$tmp"; }
+install_deps(){ local tool missing=0; for tool in curl tar gzip openssl jq sha256sum timeout stat od install mktemp; do command -v "$tool" >/dev/null 2>&1 || missing=1; done; if (( ! missing )) && [[ -s /etc/ssl/certs/ca-certificates.crt ]]; then return 0; fi; case "$PKG" in apk) apk add --no-cache curl ca-certificates tar gzip openssl jq coreutils;; apt) export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y curl ca-certificates tar gzip openssl jq coreutils;; dnf) dnf install -y curl ca-certificates tar gzip openssl jq coreutils;; esac; }
+# A file on PATH is not evidence that the core is executable or healthy.
+core_version() (
+  ulimit -c 0
+  local out
+  out=$(timeout -k 2 15 "$1" version 2>/dev/null) || return 1
+  [[ "$out" == "sing-box version "* ]] || return 1
+  printf '%s\n' "${out%%$'\n'*}"
+)
+core_environment(){
+  printf '架构: %s; 虚拟化: %s\n' "$(uname -m)" "$(systemd-detect-virt 2>/dev/null || true)"
+  if command -v findmnt >/dev/null; then
+    findmnt -T /usr/local/bin -n -o TARGET,FSTYPE,OPTIONS 2>/dev/null | cut -c1-240 || true
+  fi
+  if [[ -r /sys/fs/cgroup/memory.max ]]; then
+    printf '容器内存上限: %s\n' "$(cat /sys/fs/cgroup/memory.max)"
+  fi
+}
+core_arch_ok(){
+  # ELF64, little endian; e_machine = x86_64 or AArch64.
+  local header machine
+  header=$(od -An -tx1 -N6 "$1" | tr -d ' \n') || return 1
+  machine=$(od -An -tx1 -j18 -N2 "$1" | tr -d ' \n') || return 1
+  [[ "$header" == 7f454c460201 ]] || return 1
+  case "$SARCH" in amd64) [[ "$machine" == 3e00 ]];; arm64) [[ "$machine" == b700 ]];; *) return 1;; esac
+}
+core_configs_ok() (
+  ulimit -c 0
+  local f
+  # Validate existing project and standalone configurations before replacing
+  # a shared binary. Do not print config contents, change or restart services.
+  for f in "$NODES"/*.json /etc/singbox-deploy-v2/nodes/*.json /etc/sing-box/config.json; do
+    [[ -f "$f" ]] || continue
+    if ! timeout -k 2 30 "$1" check -c "$f" >/dev/null 2>&1; then
+      printf '候选核心无法通过现有配置检查: %s\n' "$f" >&2
+      return 1
+    fi
+  done
+)
+install_singbox(){
+  local current mode version dest=/usr/local/bin/sing-box
+  current=$(command -v sing-box || true)
+  # bash may not find a non-executable local binary on PATH.
+  if [[ -f "$dest" && ! -x "$dest" ]]; then current=$dest; fi
+  if [[ -n "$current" ]] && version=$(core_version "$current"); then
+    return 0
+  fi
+  if [[ "$current" == "$dest" && -f "$dest" && ! -L "$dest" && ! -x "$dest" ]]; then
+    mode=$(stat -c %a "$dest") || return 1
+    if chmod 755 "$dest"; then
+      if version=$(core_version "$dest") && core_configs_ok "$dest"; then
+        say '已修复 sing-box 执行权限'
+        hash -r
+        return 0
+      fi
+      chmod "$mode" "$dest" || die '无法恢复原始核心权限'
+    fi
+  fi
+  say '未检测到可用 sing-box 核心，开始验证官方稳定版'
+  core_environment
+  if ! install_verified_core "$dest"; then
+    die '核心安装失败，未启用不兼容核心；请检查下载、容器限制及现有配置'
+  fi
+  hash -r
+}
+install_verified_core() (
+  # Subshell isolates traps and rolls back if anything fails after replacement.
+  local dest=$1 tmp stage='' backup='' swapped=0 committed=0
+  local tag ver dir asset digest url version
+  tmp=$(mktemp -d) || return 1
+  trap '
+    if (( swapped && ! committed )); then
+      if [[ -n "$backup" ]]; then
+        if ! mv -fT "$backup" "$dest"; then
+          printf "回滚失败，请手动恢复: %s\n" "$backup" >&2
+        fi
+      else
+        rm -f -- "$dest"
+      fi
+    fi
+    [[ -z "$stage" ]] || rm -f -- "$stage"
+    rm -rf -- "$tmp"
+  ' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  curl -fsSL --retry 2 --connect-timeout 10 --max-time 60 \
+    https://api.github.com/repos/SagerNet/sing-box/releases/latest -o "$tmp/release.json" || return 1
+  tag=$(jq -er '.tag_name' "$tmp/release.json") || return 1
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  ver=${tag#v}
+  dir="sing-box-$ver-linux-$SARCH"
+  asset="$dir.tar.gz"
+  url="https://github.com/SagerNet/sing-box/releases/download/$tag/$asset"
+  # Require official release asset digest; never install an unverified archive.
+  digest=$(jq -er --arg n "$asset" --arg u "$url" \
+    '.assets[] | select(.name==$n and .browser_download_url==$u) | .digest' "$tmp/release.json") || return 1
+  if [[ ! "$digest" =~ ^sha256:[a-fA-F0-9]{64}$ ]]; then
+    echo '官方资产 SHA256 不可用，拒绝未经校验的安装' >&2
+    return 1
+  fi
+  curl -fL --retry 2 --connect-timeout 10 --max-time 300 "$url" -o "$tmp/a.tar.gz" || return 1
+  printf '%s  %s\n' "${digest#sha256:}" "$tmp/a.tar.gz" | sha256sum -c - || return 1
+  gzip -t "$tmp/a.tar.gz" || return 1
+  # Extract only the expected binary into a regular file.
+  tar -xOzf "$tmp/a.tar.gz" "$dir/sing-box" > "$tmp/candidate" || return 1
+  core_arch_ok "$tmp/candidate" || { echo '候选核心 ELF 架构不兼容' >&2; return 1; }
+  mkdir -p "$(dirname "$dest")" || return 1
+  stage=$(mktemp "${dest}.new.XXXXXX") || return 1
+  install -m 755 "$tmp/candidate" "$stage" || return 1
+  # Test on the destination filesystem, including noexec/Podman constraints.
+  version=$(core_version "$stage") || { echo '候选核心无法运行（权限、段错误或超时），保留原文件' >&2; return 1; }
+  [[ "$version" == "sing-box version $ver" || "$version" == "sing-box version $ver "* ]] || return 1
+  core_configs_ok "$stage" || return 1
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    backup=$(mktemp "${dest}.bak.XXXXXX") || return 1
+    if ! cp -aT -- "$dest" "$backup"; then rm -f -- "$backup"; return 1; fi
+  fi
+  swapped=1
+  mv -fT -- "$stage" "$dest" || return 1
+  version=$(core_version "$dest") || return 1
+  committed=1
+  printf '核心安装成功: %s\n' "$version"
+  [[ -z "$backup" ]] || printf '原核心备份: %s\n' "$backup"
+)
 lowmem(){ local limit; limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [[ "$limit" =~ ^[0-9]+$ ]] && (( limit <= 100663296 )); then echo 28MiB; else echo 128MiB; fi; }
-prepare(){ install_deps; install_singbox; sing-box version | head -1; mkdir -p "$NODES"; chmod 700 "$BASE" "$NODES"; }
+prepare(){ install_deps; install_singbox; core_version "$(command -v sing-box)" || die '核心运行检查失败'; mkdir -p "$NODES"; chmod 700 "$BASE" "$NODES"; }
 cert(){ if [[ -s "$BASE/cert.pem" && -s "$BASE/key.pem" ]]; then return; fi; local ip=$1; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 -days 3650 -keyout "$BASE/key.pem" -out "$BASE/cert.pem" -subj '/CN=singbox.local' -addext "subjectAltName=DNS:singbox.local,IP:$ip" >/dev/null 2>&1 || die '生成证书失败'; chmod 600 "$BASE/key.pem"; }
 urlenc(){ local s=$1 i c h out=''; LC_ALL=C; for ((i=0;i<${#s};i++)); do c=${s:i:1}; case "$c" in [a-zA-Z0-9._~-]) out+="$c";; *) printf -v h '%%%02X' "'$c"; out+="$h";; esac; done; printf '%s' "$out"; }
 regen(){ : > "$EXPORT"; local f; for f in "$NODES"/*.link; do [[ -f "$f" ]] && cat "$f" >> "$EXPORT"; done; chmod 600 "$EXPORT"; }
@@ -161,7 +283,8 @@ diagnose(){
   say '=== 环境 ==='
   printf '系统: %s\n架构: %s\n' "$PRETTY_NAME" "$(uname -m)"
   free -h 2>/dev/null || true
-  if command -v sing-box >/dev/null; then sing-box version | head -1; else echo 'sing-box 未安装'; fi
+  core_environment
+  if command -v sing-box >/dev/null; then core_version "$(command -v sing-box)" || echo 'sing-box 核心异常，请重新选择安装节点以修复'; else echo 'sing-box 未安装或不可执行'; fi
   say '=== 节点配置与服务 ==='
   for f in "$NODES"/*.json; do
     [[ -f "$f" ]] || continue
