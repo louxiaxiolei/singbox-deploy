@@ -117,6 +117,22 @@ remote_relay_manage() {
   remote_cmd='command -v curl >/dev/null 2>&1 && bash -c "$(curl -fsSL https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/relay/sb.sh)"'
   ssh -tt -p "$port" -o ConnectTimeout=10 -o StrictHostKeyChecking=ask -- "$target" "$remote_cmd"
 }
+xray_menu(){
+  local cache=/usr/local/lib/singbox-deploy/xray_manager.py tmp
+  command -v python3 >/dev/null 2>&1 || { echo 'Xray 模块需要 python3，请先安装'; return 1; }
+  [[ -d /run/systemd/system ]] || { echo 'Xray 模块需要 systemd，原 sing-box 功能仍可使用'; return 1; }
+  mkdir -p /usr/local/lib/singbox-deploy
+  tmp=$(mktemp /usr/local/lib/singbox-deploy/.xray-XXXXXX) || return 1
+  if command -v curl >/dev/null 2>&1 && curl -fsSL --connect-timeout 8 --max-time 45 "https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/relay/xray_manager.py" -o "$tmp" &&
+     python3 -c 'import sys; compile(open(sys.argv[1],"rb").read(), sys.argv[1], "exec")' "$tmp"; then
+    chmod 700 "$tmp" && mv -f "$tmp" "$cache" || { rm -f "$tmp"; return 1; }
+  else
+    echo 'Xray 模块更新失败，尝试本地缓存。'
+  fi
+  rm -f "$tmp"
+  [[ -s "$cache" ]] || { echo '暂无缓存，请联网后再试'; return 1; }
+  python3 "$cache"
+}
 while true;do
   echo
   echo '====== Sing-box 一键管理 ======'
@@ -130,6 +146,7 @@ while true;do
   echo '8. 中转高级管理（添加/查看/删除落地）'
   echo '9. 批量设置本机多个入口使用同一落地'
   echo '10. 通过 SSH 管理远程中转 VPS（Akile 落地）'
+  echo '11. 独立 Xray / XHTTP 管理'
   echo '0. 退出'
   read -r -p '请选择: ' choice || exit 0
   case "$choice" in
@@ -143,6 +160,7 @@ while true;do
     8) ensure_curl && relay_menu || true;;
     9) ensure_curl && relay_menu batch || true;;
     10) remote_relay_manage || true;;
+    11) xray_menu || true;;
     0) exit 0;;
     *) echo '无效选项';;
   esac
