@@ -303,8 +303,24 @@ diagnose(){
   ss -lntu 2>/dev/null | head -35 || echo '未安装 ss，无法显示监听情况'
   say '云服务商安全组及外部 NAT 映射无法从服务器内部完全验证'
 }
+xray_menu(){
+  local cache=/usr/local/lib/singbox-deploy/xray_manager.py tmp
+  command -v python3 >/dev/null 2>&1 || { echo 'Xray 模块需要 python3，请先安装'; return 1; }
+  [[ -d /run/systemd/system ]] || { echo 'Xray 模块需要 systemd，原 sing-box 功能仍可使用'; return 1; }
+  mkdir -p /usr/local/lib/singbox-deploy
+  tmp=$(mktemp /usr/local/lib/singbox-deploy/.xray-XXXXXX) || return 1
+  if command -v curl >/dev/null 2>&1 && curl -fsSL --connect-timeout 8 --max-time 45 "https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/main/xray_manager.py" -o "$tmp" &&
+     python3 -c 'import sys; compile(open(sys.argv[1],"rb").read(), sys.argv[1], "exec")' "$tmp"; then
+    chmod 700 "$tmp" && mv -f "$tmp" "$cache" || { rm -f "$tmp"; return 1; }
+  else
+    echo 'Xray 模块更新失败，尝试本地缓存。'
+  fi
+  rm -f "$tmp"
+  [[ -s "$cache" ]] || { echo '暂无缓存，请联网后再试'; return 1; }
+  python3 "$cache"
+}
 mkdir -p "$NODES"; chmod 700 "$BASE" "$NODES"
 say '========== singbox-deploy =========='
-printf '系统: %s\n1. VLESS + Reality\n2. Hysteria2 (UDP)\n3. TUIC (UDP)\n4. VMess + WebSocket\n5. Trojan + TLS\n6. 逐个安装全部协议\n7. 查看节点\n8. 删除节点\n9. 重启所有节点\n10. 备份节点配置\n11. 恢复节点配置\n12. 故障诊断\n0. 退出\n' "$PRETTY_NAME"
+printf '系统: %s\n1. VLESS + Reality\n2. Hysteria2 (UDP)\n3. TUIC (UDP)\n4. VMess + WebSocket\n5. Trojan + TLS\n6. 逐个安装全部协议\n7. 查看节点\n8. 删除节点\n9. 重启所有节点\n10. 备份节点配置\n11. 恢复节点配置\n12. 故障诊断\n13. 独立 Xray / XHTTP 管理\n0. 退出\n' "$PRETTY_NAME"
 read -r -p '请选择: ' choice
-case "$choice" in 1) add_node reality;; 2) add_node hy2;; 3) add_node tuic;; 4) add_node vmess;; 5) add_node trojan;; 6) for p in reality hy2 tuic vmess trojan; do add_node "$p"; done;; 7) view_nodes;; 8) remove_node;; 9) restart_nodes;; 10) backup_nodes;; 11) restore_nodes;; 12) diagnose;; 0) exit;; *) die '无效选项';; esac
+case "$choice" in 1) add_node reality;; 2) add_node hy2;; 3) add_node tuic;; 4) add_node vmess;; 5) add_node trojan;; 6) for p in reality hy2 tuic vmess trojan; do add_node "$p"; done;; 7) view_nodes;; 8) remove_node;; 9) restart_nodes;; 10) backup_nodes;; 11) restore_nodes;; 12) diagnose;; 13) xray_menu;; 0) exit;; *) die '无效选项';; esac
