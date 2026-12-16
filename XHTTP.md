@@ -7,8 +7,11 @@ Xray 子菜单不依赖 sing-box 核心。已有 LM 缓存需在将来用户主�
 
 ## 运行要求
 
-Linux x86_64 或 aarch64，root、systemd、Python 3.8+、curl、OpenSSL、ss。
-Alpine/OpenRC 原 sing-box 功能仍保留；本新增子模块不支持 OpenRC。
+Linux x86_64 或 aarch64，root、systemd、Python 3.8+、curl、OpenSSL、ss、CA 证书。
+当选择 Xray 子菜单时，自动检测上述依赖并仅安装缺失或不可运行的包（Debian/Ubuntu: APT；Rocky: DNF；Alpine: APK，但仍要求 systemd）。
+Debian/Ubuntu 使用 iproute2，Rocky 使用 iproute；已满足依赖时无需刷新软件源。安装失败或安装后仍不满足要求时，停止进入 Xray 菜单，不覆盖原有节点或启动服务。
+不执行全系统升级，不主动重启服务；系统包管理器自身的安装钩子仍按发行版规则运行。Alpine/OpenRC 原 sing-box 功能仍保留；本新增子模块不支持 OpenRC。
+从完全缺少 curl 的系统启动远程入口时，仍须先通过发行版包管理器安装 curl（或将脚本下载到本地）。
 首次新增节点从 XTLS 官方稳定版下载 ZIP 和 .dgst，强制 SHA256 校验并执行版本检测。
 安装到 /etc/singbox-deploy-xray/cores/<version>/xray；已有节点绑定原版本绝对路径。
 缓存核心不被覆盖。没有自动升级或自动重启现有 Xray 节点的行为。
@@ -55,6 +58,8 @@ TLS H3 不提供跳过证书校验；证书及私钥被复制到节点私有目�
 PYTHONPATH=. python3 tests/test_xray_manager.py
 XRAY_TEST_BIN=/path/to/official/xray PYTHONPATH=. python3 tests/test_xray_manager.py
 bash -n install.sh
+bash tests/test-xray-deps.sh install.sh
+bash tests/test-xray-deps.sh sb.sh
 bash tests/test-core-repair.sh install.sh
 ```
 

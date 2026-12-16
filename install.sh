@@ -333,10 +333,68 @@ install_selected(){
     fi
   done
 }
+# Xray dependencies are installed only when the independent Xray menu is selected.
+xray_missing_deps(){
+  local ip_pkg=$1
+  if ! command -v python3 >/dev/null 2>&1 ||
+     ! python3 -c 'import sys, ssl, fcntl, zipfile, urllib.request; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+    printf '%s\n' python3
+  fi
+  if ! command -v curl >/dev/null 2>&1 || ! curl --version >/dev/null 2>&1; then printf '%s\n' curl; fi
+  if ! command -v openssl >/dev/null 2>&1 || ! openssl version >/dev/null 2>&1; then printf '%s\n' openssl; fi
+  if ! command -v ss >/dev/null 2>&1 || ! ss -V >/dev/null 2>&1; then printf '%s\n' "$ip_pkg"; fi
+  if [[ ! -s /etc/ssl/certs/ca-certificates.crt &&
+        ! -s /etc/pki/tls/certs/ca-bundle.crt &&
+        ! -s /etc/ssl/cert.pem ]]; then
+    printf '%s\n' ca-certificates
+  fi
+  return 0
+}
+xray_ensure_deps() (
+  [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1 ||
+    { echo 'Xray 模块需要运行中的 systemd；原 sing-box 功能仍可使用' >&2; return 1; }
+  local ID='' manager ip_pkg
+  local -a missing=()
+  if [[ ! -r /etc/os-release ]]; then echo '无法识别 Linux 系统' >&2; return 1; fi
+  . /etc/os-release
+  case "$ID" in
+    debian|ubuntu) manager=apt-get; ip_pkg=iproute2;;
+    rocky) manager=dnf; ip_pkg=iproute;;
+    alpine) manager=apk; ip_pkg=iproute2;;
+    *) echo "Xray 自动依赖安装暂不支持系统: $ID" >&2; return 1;;
+  esac
+  mapfile -t missing < <(xray_missing_deps "$ip_pkg")
+  ((${#missing[@]})) || return 0
+  printf '检测到 Xray 依赖缺失或异常，自动安装: %s\n' "${missing[*]}"
+  if ! command -v "$manager" >/dev/null 2>&1; then
+    echo "缺少系统包管理器: $manager" >&2; return 1
+  fi
+  case "$manager" in
+    apt-get)
+      if ! DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update ||
+         ! DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends --no-upgrade "${missing[@]}"; then
+        echo 'Xray 依赖安装失败，请检查 APT 软件源、网络或磁盘空间；未启动 Xray' >&2; return 1
+      fi;;
+    dnf)
+      if ! dnf -y --setopt=install_weak_deps=False install "${missing[@]}"; then
+        echo 'Xray 依赖安装失败，请检查 DNF 软件源、网络或磁盘空间；未启动 Xray' >&2; return 1
+      fi;;
+    apk)
+      if ! apk add --no-cache "${missing[@]}"; then
+        echo 'Xray 依赖安装失败，请检查 APK 软件源、网络或磁盘空间；未启动 Xray' >&2; return 1
+      fi;;
+  esac
+  hash -r
+  mapfile -t missing < <(xray_missing_deps "$ip_pkg")
+  if ((${#missing[@]})); then
+    printf 'Xray 依赖安装后仍不可用: %s（Python 需要 3.8+）；未启动 Xray\n' "${missing[*]}" >&2
+    return 1
+  fi
+  echo 'Xray 依赖检查通过'
+)
 xray_menu(){
   local cache=/usr/local/lib/singbox-deploy/xray_manager.py tmp
-  command -v python3 >/dev/null 2>&1 || { echo 'Xray 模块需要 python3，请先安装'; return 1; }
-  [[ -d /run/systemd/system ]] || { echo 'Xray 模块需要 systemd，原 sing-box 功能仍可使用'; return 1; }
+  xray_ensure_deps || return 1
   mkdir -p /usr/local/lib/singbox-deploy
   tmp=$(mktemp /usr/local/lib/singbox-deploy/.xray-XXXXXX) || return 1
   if command -v curl >/dev/null 2>&1 && curl -fsSL --connect-timeout 8 --max-time 45 "https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/relay/xray_manager.py" -o "$tmp" &&
