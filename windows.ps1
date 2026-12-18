@@ -85,9 +85,9 @@ function New-Port {
     throw 'Could not find an unused port.'
 }
 function Reality-Keys($Exe,$Core) {
-    $s = if ($Core -eq 'xray') { Core-Run $Exe @('x25519') } else { Core-Run $Exe @('generate','reality-keypair') }
+    $s = if ($Core -eq 'xray') { Core-Run $Exe @('x25519') } else { Core-Run (Get-Core 'xray') @('x25519') }
     $pr = [regex]::Match($s,'(?im)^\s*Private\s*Key\s*:\s*([A-Za-z0-9_-]{43})\s*$')
-    $pu = [regex]::Match($s,'(?im)^\s*(?:Public\s*Key|Password)\s*:\s*([A-Za-z0-9_-]{43})\s*$')
+    $pu = [regex]::Match($s,'(?im)^\s*(?:Public\s*Key|Password(?:\s*\(PublicKey\))?)\s*:\s*([A-Za-z0-9_-]{43})\s*$')
     if (-not ($pr.Success -and $pu.Success)) { throw 'Unrecognized REALITY key output.' }
     @{ private=$pr.Groups[1].Value; public=$pu.Groups[1].Value }
 }
