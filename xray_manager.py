@@ -21,6 +21,11 @@ import urllib.request
 import uuid
 import zipfile
 
+try:
+    from node_links import validate_text
+except ImportError:
+    validate_text = None  # standalone older deployment
+
 ROOT = Path("/etc/singbox-deploy-xray")
 UNITS = Path("/etc/systemd/system")
 MODES = ("reality", "tls-h3", "argo-h2", "argo-h3")
@@ -311,6 +316,9 @@ def create(mode):
                 os.chmod(node / name_part, 0o600)
         config, outbound, link = config_pair(mode, host, port, str(uuid.uuid4()), "/" + secrets.token_hex(8),
                                              node, sni, private, public, secrets.token_hex(8))
+        if validate_text is not None:
+            validate_text(link)
+            print("节点链接格式验证通过")
         write(node / "config.json", json.dumps(config, indent=2))
         write(node / "outbound.json", json.dumps(outbound, indent=2))
         write(node / "link.txt", link + "\n")
