@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Isolated five-protocol landing nodes. Never edits existing sing-box configs/services."""
 import argparse,base64,ipaddress,json,os,pathlib,re,secrets,shutil,socket,subprocess,sys,tempfile,time,urllib.parse,uuid
+try:
+    from node_links import validate_text
+except ImportError:
+    validate_text = None  # standalone older deployment
 BASE=pathlib.Path("/etc/singbox-deploy-v2"); NODES=BASE/"nodes";CERT=BASE/"cert";UNITS=pathlib.Path("/etc/systemd/system")
 PROTOS={"ss":"shadowsocks","hy2":"hysteria2","tuic":"tuic","reality":"vless","anytls":"anytls"}
 def fail(m):raise RuntimeError(m)
@@ -103,6 +107,9 @@ def add(proto,port,host):
     unit=UNITS/("singbox-landing-"+name+".service")
     if any(p.exists() for p in (conf,linkfile,unit)):fail("同名节点或服务已存在")
     config,link=make(proto,port,host)
+    if validate_text is not None:
+        validate_text(link)
+        print("节点链接格式验证通过")
     with tempfile.TemporaryDirectory(prefix="landing-preflight-") as d:
         p=pathlib.Path(d)/"config.json";p.write_text(json.dumps(config));run(["sing-box","check","-c",str(p)])
     print("预检查通过，自动创建独立节点；不会修改旧服务。")

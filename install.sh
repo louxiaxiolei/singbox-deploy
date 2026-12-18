@@ -197,7 +197,38 @@ install_verified_core() (
   [[ -z "$backup" ]] || printf '原核心备份: %s\n' "$backup"
 )
 lowmem(){ local limit; limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [[ "$limit" =~ ^[0-9]+$ ]] && (( limit <= 100663296 )); then echo 28MiB; else echo 128MiB; fi; }
-prepare(){ install_deps; install_singbox; core_version "$(command -v sing-box)" || die '核心运行检查失败'; mkdir -p "$NODES"; chmod 700 "$BASE" "$NODES"; }
+
+# Local link tools; download once and verify the exact bundled version.
+links_ready(){
+  local cache=/usr/local/lib/singbox-deploy/node_links.py tmp
+  if ! command -v python3 >/dev/null 2>&1; then
+    case "$( . /etc/os-release; printf '%s' "$ID" )" in
+      alpine) apk add --no-cache python3 || return 1;;
+      debian|ubuntu) DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends python3 || return 1;;
+      rocky) dnf install -y python3 || return 1;;
+      *) echo '请先安装 Python 3.8+' >&2; return 1;;
+    esac
+  fi
+  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,8) else 1)' || { echo '需要 Python 3.8+' >&2; return 1; }
+  command -v sha256sum >/dev/null || { echo '缺少 sha256sum' >&2; return 1; }
+  if [[ -f "$cache" ]] && printf '%s  %s\n' '1630e9555ee9afee0a7b5795827f4bf262e359ad9d82169afae78fad31ba84c5' "$cache" | sha256sum -c - >/dev/null 2>&1; then return 0; fi
+  mkdir -p /usr/local/lib/singbox-deploy
+  tmp=$(mktemp /usr/local/lib/singbox-deploy/.links-XXXXXX) || return 1
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout 8 --max-time 45 'https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/relay/node_links.py' -o "$tmp" || { rm -f "$tmp"; return 1; }
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$tmp" -T 45 'https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/relay/node_links.py' || { rm -f "$tmp"; return 1; }
+  else
+    rm -f "$tmp"; echo '缺少 curl 或 wget' >&2; return 1
+  fi
+  if ! printf '%s  %s\n' '1630e9555ee9afee0a7b5795827f4bf262e359ad9d82169afae78fad31ba84c5' "$tmp" | sha256sum -c - >/dev/null 2>&1; then
+    rm -f "$tmp"; echo '链接工具校验失败，未替换旧版本' >&2; return 1
+  fi
+  chmod 700 "$tmp" && mv -f "$tmp" "$cache" || { rm -f "$tmp"; return 1; }
+}
+links_menu(){ links_ready && python3 /usr/local/lib/singbox-deploy/node_links.py menu; }
+
+prepare(){ install_deps; links_ready || die '链接工具不可用，未新增节点'; install_singbox; core_version "$(command -v sing-box)" || die '核心运行检查失败'; mkdir -p "$NODES"; chmod 700 "$BASE" "$NODES"; }
 cert(){ if [[ -s "$BASE/cert.pem" && -s "$BASE/key.pem" ]]; then return; fi; local ip=$1; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 -days 3650 -keyout "$BASE/key.pem" -out "$BASE/cert.pem" -subj '/CN=singbox.local' -addext "subjectAltName=DNS:singbox.local,IP:$ip" >/dev/null 2>&1 || die '生成证书失败'; chmod 600 "$BASE/key.pem"; }
 urlenc(){ local s=$1 i c h out=''; LC_ALL=C; for ((i=0;i<${#s};i++)); do c=${s:i:1}; case "$c" in [a-zA-Z0-9._~-]) out+="$c";; *) printf -v h '%%%02X' "'$c"; out+="$h";; esac; done; printf '%s' "$out"; }
 regen(){ : > "$EXPORT"; local f; for f in "$NODES"/*.link; do [[ -f "$f" ]] && cat "$f" >> "$EXPORT"; done; chmod 600 "$EXPORT"; }
@@ -232,6 +263,7 @@ add_node(){ local proto=$1 shared_name="${2:-}" ip port external name label id u
  vmess) path="/$(openssl rand -hex 6)"; inbound=$(jq -n --arg uuid "$uuid" --arg path "$path" --argjson port "$port" '{type:"vmess",tag:"in",listen:"0.0.0.0",listen_port:$port,users:[{uuid:$uuid,alterId:0}],transport:{type:"ws",path:$path}}'); link="vmess://$(jq -cn --arg add "$ip" --argjson port "$external" --arg id "$uuid" --arg ps "$name" --arg path "$path" '{v:"2",ps:$ps,add:$add,port:($port|tostring),id:$id,aid:"0",net:"ws",type:"none",host:"",path:$path,tls:""}' | base64 | tr -d '\n')";;
  trojan) cert "$ip"; tls=$(jq -n --arg cert "$BASE/cert.pem" --arg key "$BASE/key.pem" '{enabled:true,server_name:"singbox.local",certificate_path:$cert,key_path:$key}'); inbound=$(jq -n --arg pw "$pw" --argjson port "$port" --argjson tls "$tls" '{type:"trojan",tag:"in",listen:"0.0.0.0",listen_port:$port,users:[{password:$pw}],tls:$tls}'); link="trojan://$pw@$ip:$external?security=tls&sni=singbox.local&allowInsecure=1#$label";;
  esac
+ printf '%s\n' "$link" | python3 /usr/local/lib/singbox-deploy/node_links.py validate || die '节点链接校验失败，未创建节点'
  jq -n --argjson inbound "$inbound" '{log:{level:"error"},inbounds:[$inbound],outbounds:[{type:"direct",tag:"direct"}]}' > "$conf"; chmod 600 "$conf"; if ! GOMEMLIMIT="$(lowmem)" GOGC=50 GOMAXPROCS=1 sing-box check -c "$conf"; then rm -f "$conf"; die "配置检查失败（可能是 sing-box 版本不支持 $proto）"; fi; printf '%s\n' "$link" > "$NODES/$id.link"; printf '%s\n' "$name | $proto | 本地:$port | 连接:$external" > "$NODES/$id.info"; if ! start_node "$id"; then
   stop_node "$id" || true
   rm -f "$conf" "$NODES/$id.link" "$NODES/$id.info" "$NODES/$id.pid"
@@ -395,6 +427,7 @@ xray_ensure_deps() (
 xray_menu(){
   local cache=/usr/local/lib/singbox-deploy/xray_manager.py tmp
   xray_ensure_deps || return 1
+  links_ready || return 1
   mkdir -p /usr/local/lib/singbox-deploy
   tmp=$(mktemp /usr/local/lib/singbox-deploy/.xray-XXXXXX) || return 1
   if command -v curl >/dev/null 2>&1 && curl -fsSL --connect-timeout 8 --max-time 45 "https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/relay/xray_manager.py" -o "$tmp" &&
@@ -405,16 +438,16 @@ xray_menu(){
   fi
   rm -f "$tmp"
   [[ -s "$cache" ]] || { echo '暂无缓存，请联网后再试'; return 1; }
-  python3 "$cache"
+  PYTHONPATH=/usr/local/lib/singbox-deploy python3 "$cache"
 }
 mkdir -p "$NODES"; chmod 700 "$BASE" "$NODES"
 say '========== singbox-deploy =========='
-printf '系统: %s\n1. VLESS + Reality\n2. Hysteria2 (UDP)\n3. TUIC (UDP)\n4. VMess + WebSocket\n5. Trojan + TLS\n6. 安装全部协议\n7. 查看节点\n8. 删除节点\n9. 重启所有节点\n10. 备份节点配置\n11. 恢复节点配置\n12. 故障诊断\n13. 独立 Xray / XHTTP 管理\n0. 退出\n' "$PRETTY_NAME"
+printf '系统: %s\n1. VLESS + Reality\n2. Hysteria2 (UDP)\n3. TUIC (UDP)\n4. VMess + WebSocket\n5. Trojan + TLS\n6. 安装全部协议\n7. 查看节点\n8. 删除节点\n9. 重启所有节点\n10. 备份节点配置\n11. 恢复节点配置\n12. 故障诊断\n13. 独立 Xray / XHTTP 管理\n14. 节点链接校验 / 二维码 / TXT 导出\n0. 退出\n' "$PRETTY_NAME"
 read -r -p '请选择（支持空格多选，如 1 2 3）: ' choice
 case "$choice" in
   0) exit;;
   7) view_nodes;; 8) remove_node;; 9) restart_nodes;;
-  10) backup_nodes;; 11) restore_nodes;; 12) diagnose;; 13) xray_menu;;
+  10) backup_nodes;; 11) restore_nodes;; 12) diagnose;; 13) xray_menu;; 14) links_menu;;
   *) if [[ "$choice" =~ ^[[:space:]1-6]+$ ]]; then
        install_selected "$choice"
      else

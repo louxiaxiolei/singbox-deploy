@@ -19,6 +19,37 @@ fetch() {
   install -m 700 "$tmp" "$dst"
   rm -f "$tmp"
 }
+
+# Local link tools; download once and verify the exact bundled version.
+links_ready(){
+  local cache=/usr/local/lib/singbox-deploy/node_links.py tmp
+  if ! command -v python3 >/dev/null 2>&1; then
+    case "$( . /etc/os-release; printf '%s' "$ID" )" in
+      alpine) apk add --no-cache python3 || return 1;;
+      debian|ubuntu) DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends python3 || return 1;;
+      rocky) dnf install -y python3 || return 1;;
+      *) echo '请先安装 Python 3.8+' >&2; return 1;;
+    esac
+  fi
+  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,8) else 1)' || { echo '需要 Python 3.8+' >&2; return 1; }
+  command -v sha256sum >/dev/null || { echo '缺少 sha256sum' >&2; return 1; }
+  if [[ -f "$cache" ]] && printf '%s  %s\n' '1630e9555ee9afee0a7b5795827f4bf262e359ad9d82169afae78fad31ba84c5' "$cache" | sha256sum -c - >/dev/null 2>&1; then return 0; fi
+  mkdir -p /usr/local/lib/singbox-deploy
+  tmp=$(mktemp /usr/local/lib/singbox-deploy/.links-XXXXXX) || return 1
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout 8 --max-time 45 'https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/relay/node_links.py' -o "$tmp" || { rm -f "$tmp"; return 1; }
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$tmp" -T 45 'https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/relay/node_links.py' || { rm -f "$tmp"; return 1; }
+  else
+    rm -f "$tmp"; echo '缺少 curl 或 wget' >&2; return 1
+  fi
+  if ! printf '%s  %s\n' '1630e9555ee9afee0a7b5795827f4bf262e359ad9d82169afae78fad31ba84c5' "$tmp" | sha256sum -c - >/dev/null 2>&1; then
+    rm -f "$tmp"; echo '链接工具校验失败，未替换旧版本' >&2; return 1
+  fi
+  chmod 700 "$tmp" && mv -f "$tmp" "$cache" || { rm -f "$tmp"; return 1; }
+}
+links_menu(){ links_ready && python3 /usr/local/lib/singbox-deploy/node_links.py menu; }
+
 ensure_curl() {
   if command -v curl >/dev/null; then return; fi
   echo '缺少 curl；请先安装 curl';return 1
@@ -62,8 +93,9 @@ relay_menu() {
 landing_create() {
   ensure_python && systemd_required && singbox_required || return
   command -v openssl >/dev/null || { echo '缺少 openssl';return; }
+  links_ready || return 1
   fetch relay-enhancement/landing_manager.py "$CACHE/landing_manager.py" || return
-  python3 "$CACHE/landing_manager.py"
+  PYTHONPATH=/usr/local/lib/singbox-deploy python3 "$CACHE/landing_manager.py"
 }
 landing_manage() {
   ensure_python && systemd_required && singbox_required || return
@@ -179,6 +211,7 @@ xray_ensure_deps() (
 xray_menu(){
   local cache=/usr/local/lib/singbox-deploy/xray_manager.py tmp
   xray_ensure_deps || return 1
+  links_ready || return 1
   mkdir -p /usr/local/lib/singbox-deploy
   tmp=$(mktemp /usr/local/lib/singbox-deploy/.xray-XXXXXX) || return 1
   if command -v curl >/dev/null 2>&1 && curl -fsSL --connect-timeout 8 --max-time 45 "https://raw.githubusercontent.com/louxiaxiolei/singbox-deploy/relay/xray_manager.py" -o "$tmp" &&
@@ -189,7 +222,7 @@ xray_menu(){
   fi
   rm -f "$tmp"
   [[ -s "$cache" ]] || { echo '暂无缓存，请联网后再试'; return 1; }
-  python3 "$cache"
+  PYTHONPATH=/usr/local/lib/singbox-deploy python3 "$cache"
 }
 while true;do
   echo
@@ -205,6 +238,7 @@ while true;do
   echo '9. 批量设置本机多个入口使用同一落地'
   echo '10. 通过 SSH 管理远程中转 VPS（Akile 落地）'
   echo '11. 独立 Xray / XHTTP 管理'
+  echo '12. 节点链接校验 / 二维码 / TXT 导出'
   echo '0. 退出'
   read -r -p '请选择: ' choice || exit 0
   case "$choice" in
@@ -219,6 +253,7 @@ while true;do
     9) ensure_curl && relay_menu batch || true;;
     10) remote_relay_manage || true;;
     11) xray_menu || true;;
+    12) links_menu || true;;
     0) exit 0;;
     *) echo '无效选项';;
   esac

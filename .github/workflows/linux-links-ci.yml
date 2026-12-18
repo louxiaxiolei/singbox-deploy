@@ -1,0 +1,38 @@
+name: Linux LM link validation and QR
+on:
+  push:
+    paths:
+      - install.sh
+      - sb.sh
+      - node_links.py
+      - xray_manager.py
+      - 'relay-enhancement/**'
+      - 'tests/**'
+      - .github/workflows/linux-links-ci.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install local QR tools
+        run: sudo apt-get update && sudo apt-get install -y qrencode zbar-tools jq
+      - name: Syntax and isolated regression tests
+        run: |
+          set -e
+          bash -n install.sh
+          python3 -m py_compile node_links.py xray_manager.py
+          python3 -m unittest discover -s tests -p test_node_links.py -v
+          python3 -m unittest discover -s tests -p test_xray_manager.py -v
+          bash tests/test-link-helper.sh install.sh
+          bash tests/test-xray-deps.sh install.sh
+          bash tests/test-core-repair.sh install.sh
+          if [[ -f sb.sh ]]; then
+            bash -n sb.sh
+            python3 -m py_compile relay-enhancement/landing_manager.py
+            bash tests/test-link-helper.sh sb.sh
+            bash tests/test-xray-deps.sh sb.sh
+          fi
